@@ -89,7 +89,6 @@ impl NodeProcessor for ClipProcessor {
         _output_preferences: &OutputPreferences,
     ) -> Result<(), ProcessError> {
         // TODO: Add validation for unexpected attributes
-        // TODO: Validate behavior when min > max - spec says "all values are set to max" but not tested
         // TODO: Add test for integer type clipping (int8, int16, int32, uint8, uint16) - opset 12+; int64 and uint32 are covered
         // TODO: Add test for NaN/Inf handling - spec doesn't specify behavior
 

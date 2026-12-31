@@ -1,4 +1,5 @@
 use super::prelude::*;
+use onnx_ir::node::clip::{ClipConfig, ClipInput};
 
 /// Which native scalar type a Clip bound is emitted as: the type of a static
 /// literal, or the cast target of a runtime bound.
@@ -48,6 +49,20 @@ impl ClipBoundCast {
             Self::F64 => super::super::codegen::f64_to_tokens(v.elem::<f64>()),
         }
     }
+
+    /// True when both bounds are static and `min <= max`.
+    fn static_bounds_ordered(self, config: &ClipConfig) -> bool {
+        let (Some(ClipInput::Static(min)), Some(ClipInput::Static(max))) =
+            (&config.min, &config.max)
+        else {
+            return false;
+        };
+        match self {
+            Self::I64 => min.elem::<i64>() <= max.elem::<i64>(),
+            Self::U64 => min.elem::<u64>() <= max.elem::<u64>(),
+            Self::F64 => min.elem::<f64>() <= max.elem::<f64>(),
+        }
+    }
 }
 
 /// Token stream for a single Clip `min`/`max` bound. Static bounds are
@@ -56,15 +71,15 @@ impl ClipBoundCast {
 /// See `ClipBoundCast` for why the cast width is chosen up front from the
 /// data tensor's dtype.
 fn clip_bound_expr(
-    bound: &Option<onnx_ir::node::clip::ClipInput>,
+    bound: &Option<ClipInput>,
     inputs: &[Argument],
     scope: &mut ScopeAtPosition<'_>,
     bound_cast: ClipBoundCast,
 ) -> Option<TokenStream> {
     match bound {
         None => None,
-        Some(onnx_ir::node::clip::ClipInput::Static(v)) => Some(bound_cast.literal(*v)),
-        Some(onnx_ir::node::clip::ClipInput::Runtime(r)) => {
+        Some(ClipInput::Static(v)) => Some(bound_cast.literal(*v)),
+        Some(ClipInput::Runtime(r)) => {
             let arg = &inputs[r.input_index];
             let cast_ty = bound_cast.tokens();
             match &arg.ty {
@@ -110,8 +125,13 @@ impl NodeCodegen for onnx_ir::clip::ClipNode {
         let input = scope.arg(self.inputs.first().unwrap());
 
         match (min_expr, max_expr) {
-            (Some(min), Some(max)) => quote! {
+            (Some(min), Some(max)) if bound_cast.static_bounds_ordered(&self.config) => quote! {
                 let #output = #input.clamp(#min, #max);
+            },
+            // ONNX defines Clip as `Min(max, Max(input, min))`, so `min > max` gives max. Burn
+            // leaves that case of `clamp` to the backend, and the CPU backend panics.
+            (Some(min), Some(max)) => quote! {
+                let #output = #input.clamp_min(#min).clamp_max(#max);
             },
             (Some(min), None) => quote! {
                 let #output = #input.clamp_min(#min);
@@ -155,6 +175,39 @@ mod tests {
         assert_snapshot!(code, @r"
         pub fn forward(&self, input: Tensor<2>) -> Tensor<2> {
             let output = input.clamp(-1f64, 1f64);
+            output
+        }
+        ");
+    }
+
+    #[test]
+    fn test_clip_static_min_above_max() {
+        let node = create_clip_node("clip1", Some(2.0), Some(1.0));
+        let code = codegen_forward_default(&node);
+        assert_snapshot!(code, @"
+        pub fn forward(&self, input: Tensor<2>) -> Tensor<2> {
+            let output = input.clamp_min(2f64).clamp_max(1f64);
+            output
+        }
+        ");
+    }
+
+    #[test]
+    fn test_clip_int_static_min_above_max() {
+        // Equal once rounded to f64, so the bounds must be compared as integers.
+        let config = ClipConfig {
+            min: Some(ClipInput::Static(Scalar::Int(9_007_199_254_740_993))),
+            max: Some(ClipInput::Static(Scalar::Int(9_007_199_254_740_992))),
+        };
+        let node = ClipNodeBuilder::new("clip1")
+            .input_tensor("input", 2, DType::I64)
+            .output_tensor("output", 2, DType::I64)
+            .config(config)
+            .build();
+        let code = codegen_forward_default(&node);
+        assert_snapshot!(code, @"
+        pub fn forward(&self, input: Tensor<2, Int>) -> Tensor<2, Int> {
+            let output = input.clamp_min(9007199254740993i64).clamp_max(9007199254740992i64);
             output
         }
         ");
@@ -248,7 +301,7 @@ mod tests {
             .config(config)
             .build();
         let code = codegen_forward_default(&node);
-        assert_snapshot!(code, @r"
+        assert_snapshot!(code, @"
         pub fn forward(
             &self,
             input: Tensor<2>,
@@ -256,10 +309,8 @@ mod tests {
             max_val: Tensor<1>,
         ) -> Tensor<2> {
             let output = input
-                .clamp(
-                    (min_val).into_scalar::<f32>() as f64,
-                    (max_val).into_scalar::<f32>() as f64,
-                );
+                .clamp_min((min_val).into_scalar::<f32>() as f64)
+                .clamp_max((max_val).into_scalar::<f32>() as f64);
             output
         }
         ");
@@ -365,14 +416,14 @@ mod tests {
             .config(config)
             .build();
         let code = codegen_forward_default(&node);
-        assert_snapshot!(code, @r"
+        assert_snapshot!(code, @"
         pub fn forward(
             &self,
             input: Tensor<2, Int>,
             min_val: i64,
             max_val: i64,
         ) -> Tensor<2, Int> {
-            let output = input.clamp(min_val as i64, max_val as i64);
+            let output = input.clamp_min(min_val as i64).clamp_max(max_val as i64);
             output
         }
         ");
@@ -418,9 +469,9 @@ mod tests {
             .config(config)
             .build();
         let code = codegen_forward_default(&node);
-        assert_snapshot!(code, @r"
+        assert_snapshot!(code, @"
         pub fn forward(&self, input: Tensor<2, Int>, max_val: i64) -> Tensor<2, Int> {
-            let output = input.clamp(1i64, max_val as i64);
+            let output = input.clamp_min(1i64).clamp_max(max_val as i64);
             output
         }
         ");

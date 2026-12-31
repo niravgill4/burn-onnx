@@ -3,6 +3,7 @@ use crate::include_models;
 include_models!(
     clip,
     clip_int_static_min_runtime_max,
+    clip_min_above_max,
     clip_static_typed_bounds
 );
 
@@ -124,5 +125,36 @@ mod tests {
         both_i
             .to_data()
             .assert_eq(&TensorData::from([-2i32, -1, 1, 3]), true);
+    }
+
+    /// ONNX sets every value to max when min > max.
+    #[test]
+    fn clip_min_above_max() {
+        // Expected values from clip_min_above_max.py (onnx ReferenceEvaluator).
+        let device = Default::default();
+        let model = clip_min_above_max::Model::from_file(
+            concat!(env!("OUT_DIR"), "/model/clip_min_above_max.bpk"),
+            &device,
+        );
+        let x = Tensor::<1>::from_floats([-2.0, 1.5, 6.0], &device);
+        let x_i = Tensor::<1, burn::tensor::Int>::from_data(
+            TensorData::from([-2i64, 1, 6]),
+            (&device, burn::tensor::DType::I64),
+        );
+
+        let (static_f, static_i, runtime_f, runtime_i) = model.forward(x, 4.0, 3.0, x_i, 4, 3);
+
+        static_f
+            .to_data()
+            .assert_eq(&TensorData::from([1f32, 1., 1.]), true);
+        static_i
+            .to_data()
+            .assert_eq(&TensorData::from([1i64, 1, 1]), true);
+        runtime_f
+            .to_data()
+            .assert_eq(&TensorData::from([3f32, 3., 3.]), true);
+        runtime_i
+            .to_data()
+            .assert_eq(&TensorData::from([3i64, 3, 3]), true);
     }
 }
